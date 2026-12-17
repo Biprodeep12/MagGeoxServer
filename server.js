@@ -10,20 +10,16 @@ const routeRoutes = require("./routes/routeRoutes");
 const { setupSockets } = require("./services/socketService");
 
 const app = express();
-app.use(cors({
-    origin: ["http://localhost:3000", "https://mapgoex.vercel.app"],
-    methods: ["GET", "POST"],
-  credentials: true
-}));
+app.use(cors({ origin: config.ALLOWED_ORIGINS, methods: ["GET", "POST"], credentials: true }));
 app.use(express.json());
 
 const server = http.createServer(app);
 const io = new Server(server, {
-  cors: {
-    origin: ["http://localhost:3000", "https://mapgoex.vercel.app"],
-    methods: ["GET", "POST"]
-  }
+  cors: { origin: config.ALLOWED_ORIGINS, methods: ["GET", "POST"] }
 });
+
+// Lets uptime checks (and the web app) wake the server and see that it is alive.
+app.get("/health", (req, res) => res.json({ ok: true }));
 
 app.use("/api/simulate", simulationRoutes(io, config));
 app.use("/api/route", routeRoutes(config));

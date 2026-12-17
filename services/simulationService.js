@@ -1,160 +1,118 @@
 const turf = require("@turf/turf");
-const BusStopInfoModel = require("../models/BusStopInfo");
-const { fetchORSRoute } = require("./orsService");
+const { fetchBusLine } = require("./orsService");
 
+// routeId -> { intervalId, meta, snapshot }
 const simulations = new Map();
+// Trips being prepared (waiting on the routing provider), so a double click starts only one bus.
+const starting = new Map();
 
-async function startSimulation(routeDoc, { ORS_API_KEY, io, options = {}, TICK_MS, BUS_SPEED_KMH, PROXIMITY_METERS }) {
-  try {
-    const routeId = routeDoc.Route;
-    console.log(`[INFO] Starting simulation for route: ${routeId}`);
-    if (simulations.has(routeId)) {
-      console.log(`[WARN] Simulation already running for route: ${routeId}`);
-      return simulations.get(routeId).meta;
-    }
+const TIME_FORMAT = { hour: "2-digit", minute: "2-digit", hour12: true, timeZone: "Asia/Kolkata" };
+const clock = (ms) => new Date(ms).toLocaleTimeString("en-US", TIME_FORMAT);
 
-    const geometry = await fetchORSRoute(routeDoc.startPoint.coords, routeDoc.endPoint.coords, ORS_API_KEY);
-    if (!geometry || geometry.type !== "LineString") {
-      console.error(`[ERROR] Unsupported geometry from ORS for route ${routeId}`);
-      throw new Error("Unsupported geometry from ORS");
-    }
+function isRunning(routeId) {
+  return simulations.has(routeId) || starting.has(routeId);
+}
 
+/** The latest position and arrival times of a running bus, for riders who join mid-trip. */
+function getSnapshot(routeId) {
+  const sim = simulations.get(routeId);
+  return sim ? sim.snapshot : null;
+}
+
+async function startSimulation(routeDoc, config) {
+  const routeId = routeDoc.Route;
+  if (simulations.has(routeId)) return simulations.get(routeId).meta;
+  if (starting.has(routeId)) return starting.get(routeId);
+
+  const pending = prepareAndRun(routeDoc, config).finally(() => starting.delete(routeId));
+  starting.set(routeId, pending);
+  return pending;
+}
+
+async function prepareAndRun(routeDoc, { io, options = {}, TICK_MS, BUS_SPEED_KMH, ...routing }) {
+  const routeId = routeDoc.Route;
+  console.log(`[INFO] Starting simulation for route: ${routeId}`);
+
+  // The bus drives the same line riders see on the map.
+  const geometry = await fetchBusLine(routeDoc, routing);
   const line = turf.lineString(geometry.coordinates);
   const totalLengthKm = turf.length(line, { units: "kilometers" });
 
-  const stops = (routeDoc.busStops || []).map((s) => ({
-    stopId: s.stopId,
-    name: s.name,
-    coords: s.coords,
-    reached: false,
-  }));
+  // Where each stop sits along the line. A stop never comes before the one in front of it.
+  let furthest = 0;
+  const stops = (routeDoc.busStops || []).map((s, index, all) => {
+    let alongKm = turf.nearestPointOnLine(line, turf.point(s.coords), { units: "kilometers" }).properties.location;
+    if (index === 0) alongKm = 0;
+    if (index === all.length - 1) alongKm = totalLengthKm;
+    alongKm = Math.max(alongKm, furthest);
+    furthest = alongKm;
+    return { stopId: s.stopId, name: s.name, coords: s.coords, alongKm, reached: false, reachedAt: null };
+  });
 
   const speedKmh = options.speedKmh || BUS_SPEED_KMH;
   const stepKm = (speedKmh / 3600) * (TICK_MS / 1000);
-
-  let distanceAlongKm = 0;
   const busId = routeId;
-
   const meta = { routeId, busId, speedKmh, totalLengthKm, startedAt: new Date() };
+  const sim = { intervalId: null, meta, snapshot: null };
+  let distanceAlongKm = 0;
 
-  const intervalId = setInterval(async () => {
-    distanceAlongKm += stepKm;
-    if (distanceAlongKm > totalLengthKm) distanceAlongKm = totalLengthKm;
+  const tick = () => {
+    distanceAlongKm = Math.min(totalLengthKm, distanceAlongKm + stepKm);
+    const finished = distanceAlongKm >= totalLengthKm;
+    const now = Date.now();
 
     const currentPoint = turf.along(line, distanceAlongKm, { units: "kilometers" });
     const coords = currentPoint.geometry.coordinates;
-
-    let heading = null;
-    if (distanceAlongKm < totalLengthKm) {
-      const aheadPoint = turf.along(line, distanceAlongKm + 0.01, { units: "kilometers" });
-      heading = turf.bearing(currentPoint, aheadPoint);
-    }
-
-    // const stopETAs = stops.map((stop) => {
-    //   if (stop.reached) {
-    //     return { stopId: stop.stopId, eta: new Date(stop.reachedAt).toLocaleTimeString(), etaSeconds: null, reached: true };
-    //   }
-    //   const stopDistKm = turf.distance(currentPoint, turf.point(stop.coords), { units: "kilometers" });
-    //   const etaSeconds = Math.round((stopDistKm / speedKmh) * 3600);
-    //   const formattedETA = new Date(Date.now() + etaSeconds * 1000).toLocaleTimeString();
-    //   return { stopId: stop.stopId, eta: formattedETA, etaSeconds, reached: false };
-    // });
+    const heading = finished ? null : turf.bearing(currentPoint, turf.along(line, Math.min(totalLengthKm, distanceAlongKm + 0.01), { units: "kilometers" }));
 
     const stopETAs = stops.map((stop) => {
-      if (stop.reached) {
-        return {
-          stopId: stop.stopId,
-          eta: stop.reachedAt
-            ? new Date(stop.reachedAt).toLocaleTimeString("en-US", {
-                hour: "2-digit",
-                minute: "2-digit",
-                hour12: true,
-                timeZone: "Asia/Kolkata",
-              })
-            : null, 
-          etaSeconds: null,
-          reached: true,
-        };
+      if (!stop.reached && distanceAlongKm >= stop.alongKm - 0.02) {
+        stop.reached = true;
+        stop.reachedAt = now;
+        io.to(routeId).emit("stopReached", { routeId, busId, stopId: stop.stopId, stopName: stop.name, coords: stop.coords });
       }
-
-      const stopPoint = turf.point(stop.coords);
-      const stopDistKm = turf.distance(currentPoint, stopPoint, { units: "kilometers" });
-      const etaSeconds = Math.round((stopDistKm / speedKmh) * 3600);
-
-      const etaDate = new Date(Date.now() + etaSeconds * 1000);
-      const formattedETA = etaDate.toLocaleTimeString("en-US", {
-        hour: "2-digit",
-        minute: "2-digit",
-        hour12: true,
-        timeZone: "Asia/Kolkata",
-      });
-      return {
-        stopId: stop.stopId,
-        eta: formattedETA,
-        etaSeconds,
-        reached: false,
-      };
-    }).filter(Boolean);
-
-    await BusStopInfoModel.findOneAndUpdate(
-      { routeId, busId },
-      { routeId, busId, stops: stopETAs, updatedAt: new Date() },
-      { upsert: true }
-    );
-
-    io.to(routeId).emit("busStopInfo", { routeId, busId, stops: stopETAs, timestamp: Date.now() });
-    io.to(routeId).emit("locationUpdate", { busId, coords, heading, speedKmh, distanceAlongKm, finished: distanceAlongKm >= totalLengthKm, timestamp: Date.now() });
-
-    stops.forEach((stop) => {
-      if (!stop.reached) {
-        const dKm = turf.distance(currentPoint, turf.point(stop.coords), { units: "kilometers" });
-        if (dKm * 1000 <= PROXIMITY_METERS) {
-          stop.reached = true;
-          stop.reachedAt = Date.now();
-          io.to(routeId).emit("stopReached", { busId, stopId: stop.stopId, stopName: stop.name, coords: stop.coords });
-        }
-      }
+      if (stop.reached) return { stopId: stop.stopId, eta: clock(stop.reachedAt), etaSeconds: null, reached: true };
+      const etaSeconds = Math.round(((stop.alongKm - distanceAlongKm) / speedKmh) * 3600);
+      return { stopId: stop.stopId, eta: clock(now + etaSeconds * 1000), etaSeconds, reached: false };
     });
 
-    if (distanceAlongKm >= totalLengthKm) {
-      clearInterval(intervalId);
+    sim.snapshot = {
+      stops: { routeId, busId, stops: stopETAs, timestamp: now },
+      location: { routeId, busId, coords, heading, speedKmh, distanceAlongKm, finished, timestamp: now },
+    };
+    io.to(routeId).emit("busStopInfo", sim.snapshot.stops);
+    io.to(routeId).emit("locationUpdate", sim.snapshot.location);
+
+    if (finished) {
+      clearInterval(sim.intervalId);
       simulations.delete(routeId);
       console.log(`[INFO] Simulation finished for route: ${routeId}`);
-      io.to(routeId).emit("simulationFinished", { busId, routeId, timestamp: Date.now() });
+      io.to(routeId).emit("simulationFinished", { busId, routeId, timestamp: now });
+      io.to(routeId).emit("simulationStatus", { routeId, running: false });
     }
-  }, TICK_MS);
+  };
 
-  simulations.set(routeId, { intervalId, meta, state: { distanceAlongKm, stops, line } });
-  console.log(`[INFO] Simulation successfully started for route: ${routeId}`);
+  sim.intervalId = setInterval(tick, TICK_MS);
+  simulations.set(routeId, sim);
+  // Everyone watching the route hears about the new bus, not only whoever started it.
+  io.to(routeId).emit("simulationStarted", { routeId, busId });
+  io.to(routeId).emit("simulationStatus", { routeId, running: true });
+  console.log(`[INFO] Simulation running for route ${routeId} (${totalLengthKm.toFixed(1)} km, ${stops.length} stops)`);
   return meta;
-  } catch (err) {
-    console.error(`[ERROR] Failed to start simulation for route ${routeDoc.Route}:`, err.message || err);
-    console.error('[ERROR] Stack:', err.stack);
-    throw err;
-  }
 }
 
 function updateBusLocationOnly(routeId, io, payload, BUS_SPEED_KMH) {
-  try {
-    if (!payload.coords || payload.coords.length !== 2) {
-      console.error(`[ERROR] Invalid coordinates for route ${routeId}:`, payload.coords);
-      throw new Error('Invalid coordinates');
-    }
-    const msg = {
-      busId: routeId,
-      coords: payload.coords,
-      speedKmh: payload.speedKmh || BUS_SPEED_KMH,
-      manual: true,
-      timestamp: Date.now(),
-    };
-    io.to(routeId).emit("locationUpdate", msg);
-    console.log(`[INFO] Bus location updated for route: ${routeId}`);
-    return msg;
-  } catch (err) {
-    console.error(`[ERROR] Failed to update bus location for route ${routeId}:`, err.message || err);
-    console.error('[ERROR] Stack:', err.stack);
-    throw err;
-  }
+  if (!payload.coords || payload.coords.length !== 2) throw new Error("Invalid coordinates");
+  const msg = {
+    routeId,
+    busId: routeId,
+    coords: payload.coords,
+    speedKmh: payload.speedKmh || BUS_SPEED_KMH,
+    manual: true,
+    timestamp: Date.now(),
+  };
+  io.to(routeId).emit("locationUpdate", msg);
+  return msg;
 }
 
-module.exports = { startSimulation, updateBusLocationOnly };
+module.exports = { startSimulation, updateBusLocationOnly, isRunning, getSnapshot };
